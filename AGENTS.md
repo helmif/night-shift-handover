@@ -66,6 +66,8 @@ The model never sets `state` or `priority`.
 - `src/input.ts` validates and splits the feed. `src/model.ts` holds the prompt and the Claude call. `src/build.ts` checks the draft and builds the handover. `src/handler.ts` ties them together and logs.
 - `api/` holds Vercel functions. `vercel.json` maps `/handover` and `/health` to them.
 - Keep `public/`. Without it, Vercel serves the whole repo as static files.
+- `public/index.html` is the browser view: one file, no build step. All content goes through its `el()` helper, which only creates text nodes.
+- `public/data/` is a copy of `data/` for the browser view. A test fails if they differ.
 - Logs are one JSON object per line with the hotel ID, morning, request ID and reason. Never log secrets, entry text or guest names; name entry IDs instead.
 
 ## Commands

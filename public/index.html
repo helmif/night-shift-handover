@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Night-shift handover</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#f6f6f4, #17181a);
+    --card: light-dark(#fff, #212326);
+    --text: light-dark(#1c1d1f, #ececea);
+    --muted: light-dark(#5c5f66, #a5a8ae);
+    --line: light-dark(#d9d9d5, #3a3d42);
+    --act: light-dark(#b3261e, #ff8a80);
+    --pending: light-dark(#8a5300, #f2b85c);
+    --fyi: light-dark(#2f5d8a, #8fbbe8);
+    --warn-bg: light-dark(#fff3d6, #3a2f14);
+    --mark: light-dark(#ffe89a, #665312);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  .page { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 1.5rem; margin: 0; }
+  h2 { font-size: 1.15rem; margin: 32px 0 8px; }
+  .muted { color: var(--muted); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 16px 0; }
+  button, input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; min-height: 44px; }
+  button { cursor: pointer; }
+  button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
+  :focus-visible { outline: 3px solid var(--fyi); outline-offset: 2px; }
+  .box { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; margin: 12px 0; overflow-wrap: anywhere; }
+  .warnings { background: var(--warn-bg); }
+  .error { border-color: var(--act); }
+  .box p { margin: 0; }
+  .item p:first-child { font-size: 1.05rem; }
+  .act { color: var(--act); }
+  .pending { color: var(--pending); }
+  .fyi { color: var(--fyi); }
+  .state { font-size: .875rem; color: var(--muted); margin-top: 4px !important; }
+  .state strong { color: var(--text); }
+  ul { margin: 8px 0; padding-left: 20px; }
+  summary { cursor: pointer; padding: 10px 0; color: var(--muted); font-size: .875rem; }
+  blockquote { margin: 0 0 16px; padding-left: 12px; border-left: 3px solid var(--line); }
+  blockquote pre { margin: 4px 0 0; font: inherit; white-space: pre-wrap; }
+  blockquote .muted { font-size: .875rem; }
+  mark { background: var(--mark); color: inherit; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <h1>Night-shift handover</h1>
+    <p id="hotel" class="muted" style="margin:0"></p>
+    <div class="controls">
+      <label for="date">Morning of</label>
+      <input type="date" id="date" value="2026-05-30" required>
+      <button type="button" data-date="2026-05-29">29 May</button>
+      <button type="button" data-date="2026-05-30">30 May</button>
+    </div>
+  </header>
+  <p id="status" role="status"></p>
+  <main id="result"></main>
+  <noscript>This page needs JavaScript.</noscript>
+</div>
+
+<script type="module">
+  const PRIORITIES = { act: 'Act first', pending: 'Pending', fyi: 'For information' };
+  const STATES = { still_open: 'Still open', new_tonight: 'New tonight', newly_resolved: 'Newly resolved', resolved_earlier: 'Resolved earlier' };
+
+  const $ = (id) => document.getElementById(id);
+  const dateInput = $('date');
+
+  /** The only way this page builds content. Strings become text nodes, so HTML in a log is shown, never run. */
+  function el(tag, props = {}, ...children) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
+  }
+
+  const formatDate = (day, options) => new Intl.DateTimeFormat('en-GB', { ...options, timeZone: 'UTC' }).format(new Date(day));
+  const longDate = (day) => formatDate(day, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  const shortDate = (day) => formatDate(day, { day: 'numeric', month: 'short' });
+  const bullets = (lines) => el('ul', {}, ...lines.map((line) => el('li', { textContent: line })));
+
+  /** Shows the original entry word for word and marks the part the item quotes. */
+  function sourceView(id, source, quote = '') {
+    if (!source) return el('blockquote', {}, `${id}: the original text is missing.`);
+    const { text, logged, type, room, guest, status } = source;
+    const meta = [id, logged, type, room && `room ${room}`, guest, status].filter(Boolean).join(' · ');
+    const at = quote ? text.indexOf(quote) : -1;
+    const words = at < 0 || quote === text
+      ? [text]
+      : [text.slice(0, at), el('mark', { textContent: quote }), text.slice(at + quote.length)];
+    return el('blockquote', {}, el('div', { className: 'muted', textContent: meta }), el('pre', { dir: 'auto' }, ...words));
+  }
+
+  function itemView(item, sources) {
+    const quotes = new Map(item.evidence.map(({ ref, quote }) => [ref, quote]));
+    const since = item.since && item.state !== 'new_tonight' ? `, since ${shortDate(item.since)}` : '';
+    return el('article', { className: 'box item' },
+      el('p', { textContent: item.text }),
+      el('p', { className: 'state' }, el('strong', { textContent: STATES[item.state] ?? item.state }), since, item.summarised ? '' : ' · Original text, not summarised'),
+      item.flags.length > 0 ? bullets(item.flags) : '',
+      el('details', {},
+        el('summary', { textContent: `Show source: ${item.refs.join(', ')}` }),
+        ...item.refs.map((ref) => sourceView(ref, sources[ref], quotes.get(ref)))));
+  }
+
+  function handoverView({ morningDate, items, sources, notShown, warnings }) {
+    const parts = [];
+    if (warnings.length > 0) {
+      parts.push(el('section', { className: 'box warnings' }, el('strong', { textContent: 'Check this handover' }), bullets(warnings)));
+    }
+    if (items.length === 0) parts.push(el('p', { textContent: 'There are no items to show. This does not mean the night was clear.' }));
+    for (const [priority, title] of items.length > 0 ? Object.entries(PRIORITIES) : []) {
+      const group = items.filter((item) => item.priority === priority);
+      parts.push(el('section', {},
+        el('h2', { className: priority, textContent: `${title} (${group.length})` }),
+        ...(group.length > 0 ? group.map((item) => itemView(item, sources)) : [el('p', { className: 'muted', textContent: 'None.' })])));
+    }
+    if (notShown.length > 0) {
+      parts.push(el('details', {},
+        el('summary', { textContent: `Entries left out of the handover (${notShown.length}): greetings and routine records` }),
+        ...notShown.map((id) => sourceView(id, sources[id]))));
+    }
+    return { parts, status: `Handover for ${longDate(morningDate)}, up to 07:00.` };
+  }
+
+  async function fetchFeed(signal) {
+    const files = await Promise.all(['data/events.json', 'data/night-logs.md'].map((path) => fetch(path, { signal })));
+    if (files.some((file) => !file.ok)) throw new Error('The sample feed could not be loaded.');
+    const { hotel, events } = await files[0].json();
+    return { hotel, events, proseText: await files[1].text() };
+  }
+
+  async function fetchHandover(morningDate, signal) {
+    const feed = await fetchFeed(signal);
+    $('hotel').textContent = feed.hotel.name;
+    const response = await fetch('handover', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...feed, morningDate }),
+      signal,
+    });
+    const body = await response.json().catch((error) => {
+      if (signal.aborted) throw error;
+      return null;
+    });
+    if (response.ok && Array.isArray(body?.items)) return body;
+    const requestId = response.headers.get('x-request-id');
+    const reason = body?.error?.message ?? 'The server did not return a handover.';
+    throw new Error(`${reason} (HTTP ${response.status}${requestId ? `, request ${requestId}` : ''})`);
+  }
+
+  let current = new AbortController();
+  let timer;
+
+  async function load() {
+    // Drop the old request and its handover first, so one date never shows another date's items.
+    current.abort();
+    clearInterval(timer);
+    const controller = (current = new AbortController());
+    const result = $('result');
+    const status = $('status');
+    const date = dateInput.value;
+    result.replaceChildren();
+    for (const button of document.querySelectorAll('[data-date]')) button.ariaPressed = String(button.dataset.date === date);
+    if (!date) {
+      status.textContent = 'Choose a date.';
+      return;
+    }
+
+    const started = Date.now();
+    const seconds = el('span', { ariaHidden: 'true' });
+    status.replaceChildren(`Preparing the handover for ${longDate(date)}. This usually takes 30 to 45 seconds. `, seconds);
+    result.ariaBusy = 'true';
+    timer = setInterval(() => { seconds.textContent = `${Math.round((Date.now() - started) / 1000)} s`; }, 1000);
+    try {
+      const view = handoverView(await fetchHandover(date, controller.signal));
+      if (controller !== current) return;
+      result.replaceChildren(...view.parts);
+      status.textContent = view.status;
+    } catch (error) {
+      if (controller !== current) return;
+      const reason = error instanceof TypeError ? 'The handover could not be loaded. Check the connection.' : error.message;
+      status.textContent = '';
+      result.replaceChildren(el('section', { className: 'box error', role: 'alert' },
+        el('strong', { textContent: `No handover for ${longDate(date)}` }),
+        el('p', { textContent: reason }),
+        el('p', { textContent: 'Do not treat this as a clear night.' }),
+        el('div', { className: 'controls' }, el('button', { type: 'button', textContent: 'Try again', onclick: load }))));
+    } finally {
+      if (controller === current) {
+        clearInterval(timer);
+        result.ariaBusy = 'false';
+      }
+    }
+  }
+
+  // Typing a date fires a change for each digit. Every request costs a model call, so wait for a pause.
+  let typing;
+  dateInput.addEventListener('change', () => {
+    clearTimeout(typing);
+    typing = setTimeout(load, 600);
+  });
+  for (const button of document.querySelectorAll('[data-date]')) {
+    button.addEventListener('click', () => {
+      clearTimeout(typing);
+      dateInput.value = button.dataset.date;
+      load();
+    });
+  }
+  load();
+</script>
+</body>
+</html>
