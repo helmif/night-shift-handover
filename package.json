@@ -7,10 +7,14 @@
   },
   "scripts": {
     "typecheck": "tsc",
-    "test": "node --test \"test/*.test.ts\""
+    "test": "node --test \"test/*.test.ts\"",
+    "eval": "node --env-file=.env.local eval/run.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "typescript": "^7.1.2"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.25.0"
   }
 }

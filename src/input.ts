@@ -4,6 +4,8 @@ export const DAY = 24 * HOUR;
 export class HttpError extends Error {
   status: number;
   code: string;
+  /** Details for the log only. They must not contain entry text or guest names. */
+  reasons: string[] = [];
 
   constructor(status: number, code: string, message: string) {
     super(message);

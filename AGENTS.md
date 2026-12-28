@@ -57,16 +57,16 @@ The model never sets `state` or `priority`.
 - The model ID comes from `ANTHROPIC_MODEL`. The default is `claude-sonnet-5-6`.
 - Use the official SDK with `output_config.format`. Do not send `temperature` or a forced `tool_choice`.
 - Check `stop_reason` before parsing.
-- Tests use a fake model. Calls to the real API cost money and stay out of `npm test`.
+- Tests use a fake model. Calls to the real API cost money and stay out of `npm test`; use `npm run eval`.
 
 ## Code
 
 - Node 26, TypeScript run directly by Node: no build script, and only syntax that can be erased.
 - Relative imports use the `.ts` extension.
-- `src/input.ts` validates and splits the feed. `src/build.ts` checks the model draft and builds the handover.
+- `src/input.ts` validates and splits the feed. `src/model.ts` holds the prompt and the Claude call. `src/build.ts` checks the draft and builds the handover. `src/handler.ts` ties them together and logs.
 - `api/` holds Vercel functions. `vercel.json` maps `/handover` and `/health` to them.
 - Keep `public/`. Without it, Vercel serves the whole repo as static files.
-- Logs are one JSON object per line with the hotel ID, morning, request ID and reason. Never log secrets or full guest text.
+- Logs are one JSON object per line with the hotel ID, morning, request ID and reason. Never log secrets, entry text or guest names; name entry IDs instead.
 
 ## Commands
 
@@ -74,5 +74,6 @@ The model never sets `state` or `priority`.
 npm install
 npm run typecheck
 npm test
+npm run eval        # real Claude calls for both golden mornings, reads .env.local
 npx vercel dev      # local server, needs a linked Vercel project
 ```

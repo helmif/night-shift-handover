@@ -95,10 +95,12 @@ test('every entry is an item or listed in notShown, and every ref has its origin
 
 test('dates: all passport deadlines have passed, and both "tomorrow" entries are flagged as unclear', async () => {
   const { handover } = await run(sampleInput('2026-05-30'), may30());
-  const passports = itemFor(handover, 'evt_0019').flags.join('\n');
-  assert.match(passports, /evt_0001, Mon, 25 May 2026 23:14, ended on Wed, 27 May 2026 23:14/);
-  assert.match(passports, /evt_0009, Wed, 27 May 2026 02:05, ended on Fri, 29 May 2026 02:05/);
-  assert.match(passports, /log_2026-05-27_03, Thu, 28 May 2026 07:00, ended on Sat, 30 May 2026 07:00/);
+  const { flags } = itemFor(handover, 'evt_0019');
+  assert.equal(flags[0], 'Overdue: rooms 204, 207, 210, 211 are past the limit of 48 hours.');
+  const passports = flags.join('\n');
+  assert.match(passports, /Room 204: the limit of 48 hours, counted from evt_0001 \(Mon, 25 May 2026 23:14\), passed on Wed, 27 May 2026 23:14/);
+  assert.match(passports, /Rooms 207, 210, 211: the limit of 48 hours, counted from evt_0009 \(Wed, 27 May 2026 02:05\), passed on Fri, 29 May 2026 02:05/);
+  assert.match(passports, /the end of the shift in log_2026-05-27_03 \(Thu, 28 May 2026 07:00\), passed on Sat, 30 May 2026 07:00/);
   assert.match(itemFor(handover, 'evt_0014').flags.join('\n'), /"tomorrow" in evt_0014 .* could mean 30 May or 31 May/);
   assert.match(itemFor(handover, 'log_2026-05-27_11').flags.join('\n'), /"明天" in .* could mean 28 May or 29 May/);
 });
@@ -124,7 +126,7 @@ test('ungrounded items are replaced by the original text with a warning, after o
     ['weekday', { text: 'Repair is due on Friday.' }, /weekday Fri/],
     ['amount', { text: 'Approve SGD 2,500 for the lift.' }, /amount SGD 2500/],
     ['currency', { text: 'Approve USD 250 for the lift.' }, /amount USD 250/],
-    ['guest from another entry', { text: 'Bo Tan reported the lift.' }, /Bo Tan is not in its cited entries/],
+    ['guest from another entry', { text: 'Bo Tan reported the lift.' }, /names the guest of e2, which it does not cite/],
     ['moved relative date', { text: 'Lift repair is tomorrow.' }, /"tomorrow"/],
   ];
   for (const [name, over, reason] of cases) {
@@ -244,6 +246,14 @@ test('state follows the entry times and the last confirmed effect', async () => 
   assert.deepEqual(await state(7, 8), ['fyi resolved_earlier 2026-03-07']);
 });
 
+test('an open entry cited only for context does not backdate the issue', async () => {
+  const { handover } = await oneIssue(
+    [event('context', night(8), 'Guest staying 4 nights.', { status: 'pending' }), event('open', night(10), 'Boiler broken.')],
+    [['context', 'updates', 'staying 4 nights'], ['open', 'opens', 'Boiler broken']],
+  );
+  assert.deepEqual([handover.items[0]!.state, handover.items[0]!.since], ['new_tonight', '2026-03-10']);
+});
+
 test('an assumed fix keeps the issue open', async () => {
   const { handover, problems } = await run(sampleInput('2026-05-29'), may29());
   assert.deepEqual(problems, []);
@@ -290,13 +300,30 @@ test('a deadline must be stated by a cited entry, and a passed one makes the ite
   const events = [event('in', night(7), 'Form not sent.'), event('rule', night(10), 'Forms are due 48 hours after check-in.')];
   const build = (deadline: DraftIssue['deadline']) =>
     run(inputOf({ events }), draft([issue('Send the form.', 'needs_verification', [['in', 'opens', 'Form not sent'], ['rule', 'updates', 'due 48 hours']], { deadline })]));
-  const late = await build({ count: 48, unit: 'hours', ruleRef: 'rule', startRefs: ['in'] });
+  const late = await build({ count: 48, unit: 'hours', ruleRef: 'rule', starts: [{ ref: 'in', rooms: [] }] });
   assert.equal(late.handover.items[0]!.priority, 'act');
-  assert.match(late.handover.items[0]!.flags[0]!, /ended on Mon, 9 March 2026 01:00/);
-  const running = await build({ count: 48, unit: 'hours', ruleRef: 'rule', startRefs: ['rule'] });
+  assert.match(late.handover.items[0]!.flags[0]!, /passed on Mon, 9 March 2026 01:00/);
+  const running = await build({ count: 48, unit: 'hours', ruleRef: 'rule', starts: [{ ref: 'rule', rooms: [] }] });
   assert.equal(running.handover.items[0]!.priority, 'pending');
-  assert.match((await build({ count: 24, unit: 'hours', ruleRef: 'rule', startRefs: ['in'] })).problems.join('\n'), /does not state a deadline of 24/);
-  assert.match((await build({ count: 48, unit: 'hours', ruleRef: 'nope', startRefs: ['in'] })).problems.join('\n'), /deadline uses an entry/);
+  assert.match((await build({ count: 24, unit: 'hours', ruleRef: 'rule', starts: [{ ref: 'in', rooms: [] }] })).problems.join('\n'), /does not state a deadline of 24/);
+  assert.match((await build({ count: 48, unit: 'hours', ruleRef: 'nope', starts: [{ ref: 'in', rooms: [] }] })).problems.join('\n'), /deadline uses an entry/);
+});
+
+test('a room is called overdue only when every start named for it has passed', async () => {
+  const events = [event('a', night(7), 'Rooms 5, 6 not sent.'), event('b', night(10), 'Room 6 not sent. Forms are due 48 hours after check-in.')];
+  const build = (rooms: string[]) =>
+    run(inputOf({ events }), draft([issue('Rooms 5, 6: send the forms.', 'legal_deadline', [['a', 'opens', 'not sent'], ['b', 'updates', 'due 48 hours']], {
+      deadline: { count: 48, unit: 'hours', ruleRef: 'b', starts: [{ ref: 'a', rooms: ['5', '6'] }, { ref: 'b', rooms }] },
+    })]));
+  const { flags } = (await build(['6'])).handover.items[0]!;
+  assert.equal(flags[0], 'Overdue: room 5 is past the limit of 48 hours.');
+  assert.doesNotMatch(flags.join(), /No deadline/);
+  assert.match(flags[2]!, /^Room 6: the limit of 48 hours, counted from b .* ends on/);
+  assert.match((await build(['5'])).problems.join(), /deadline names a room that b does not mention/);
+  const partial = await run(inputOf({ events }), draft([issue('Rooms 5, 6: send the forms.', 'legal_deadline', [['a', 'opens', 'not sent'], ['b', 'updates', 'due 48 hours']], {
+    deadline: { count: 48, unit: 'hours', ruleRef: 'b', starts: [{ ref: 'a', rooms: ['5'] }] },
+  })]));
+  assert.match(partial.handover.items[0]!.flags.join(), /Overdue: room 5 is.*No deadline was worked out for room 6\./);
 });
 
 // ---------- Thin feeds ----------

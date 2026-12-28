@@ -96,7 +96,7 @@ const depositEntries: Parameters<typeof issue>[2] = [
   ['evt_0007', 'opens', 'No deposit collected'],
   [`${LOG}09`, 'updates', 'Still no deposit on file'],
 ];
-const fourNights: DraftIssue['deadline'] = { count: 4, unit: 'nights', ruleRef: 'evt_0006', startRefs: ['evt_0006'] };
+const fourNights: DraftIssue['deadline'] = { count: 4, unit: 'nights', ruleRef: 'evt_0006', starts: [{ ref: 'evt_0006', rooms: ['309'] }] };
 
 export const may29 = (): Draft => structuredClone(draft([
   safe, earlyCheckout, occupancy, noShow, nameMismatch, unwell, breakfast, leak, wifi, coffee,
@@ -121,7 +121,12 @@ export const may30 = (): Draft => structuredClone(draft([
     'Rooms 204, 207, 210, 211: scan and submit all passports now. The scanner is back online.',
     'legal_deadline',
     [['evt_0001', 'updates', 'Late check-in'], ...passportEntries, ['evt_0019', 'updates', 'reporting deadline is 48 hours from check-in']],
-    { deadline: { count: 48, unit: 'hours', ruleRef: 'evt_0019', startRefs: ['evt_0001', 'evt_0009', `${LOG}03`] } },
+    {
+      deadline: {
+        count: 48, unit: 'hours', ruleRef: 'evt_0019',
+        starts: [{ ref: 'evt_0001', rooms: ['204'] }, { ref: 'evt_0009', rooms: ['207', '210', '211'] }, { ref: `${LOG}03`, rooms: ['210'] }],
+      },
+    },
   ),
   issue(
     'Room 309: alert finance before Jaydeep Suthkumar checks out. The SGD 100 deposit was never collected.',

@@ -36,7 +36,13 @@ export interface DraftIssue {
   category: Category;
   entries: { ref: string; effect: Effect; quote: string }[];
   flags: string[];
-  deadline: { count: number; unit: (typeof UNITS)[number]; ruleRef: string; startRefs: string[] } | null;
+  deadline: {
+    count: number;
+    unit: (typeof UNITS)[number];
+    ruleRef: string;
+    /** Entries to count from, each with the rooms it starts the clock for. */
+    starts: { ref: string; rooms: string[] }[];
+  } | null;
 }
 
 export interface Item {
@@ -63,8 +69,6 @@ export interface Handover {
 export type Model = (input: Input, feedback: string[]) => Promise<unknown>;
 
 export class GenerationError extends HttpError {
-  reasons: string[];
-
   constructor(reasons: string[]) {
     super(502, 'generation_failed', 'The handover could not be generated. Try again.');
     this.reasons = reasons;
@@ -106,7 +110,10 @@ export function parseDraft(value: unknown): Draft {
           count: Number.isInteger(deadline.count) ? (deadline.count as number) : bad(`${at}.deadline.count`),
           unit: oneOf(deadline.unit, UNITS, `${at}.deadline.unit`),
           ruleRef: text(deadline.ruleRef, `${at}.deadline.ruleRef`),
-          startRefs: list(deadline.startRefs, `${at}.deadline.startRefs`, text),
+          starts: list(deadline.starts, `${at}.deadline.starts`, (value, path) => {
+            const start = object(value, path);
+            return { ref: text(start.ref, `${path}.ref`), rooms: list(start.rooms, `${path}.rooms`, text) };
+          }),
         },
       };
     }),
@@ -121,7 +128,8 @@ interface Thread { open: boolean; state: State; since: string | null; flags: str
 /** Only an explicit "resolved" counts. A missing or unknown status is treated as open. */
 const isOpenEvent = (source: Source): boolean =>
   source.kind === 'event' && source.status?.trim().toLowerCase() !== 'resolved';
-const shiftOf = (source: Source, input: Input): number =>
+/** 0 for the shift that ends at the cutoff, -1 for the one before, and so on. */
+export const shiftOf = (source: Source, input: Input): number =>
   source.at === null ? -Infinity : Math.ceil((source.at - input.cutoff) / DAY);
 const isTonight = (source: Source, input: Input): boolean => shiftOf(source, input) === 0;
 
@@ -154,8 +162,11 @@ function follow(entries: Entry[], input: Input): Thread {
     }
   }
 
+  // An earlier entry cited only for context did not open this issue, even if it is open itself.
   const opener = (
-    entries.find(({ source, effect }) => effect === 'opens' || effect === 'assumes_resolved' || isOpenEvent(source)) ?? entries[0]!
+    entries.find(({ effect }) => effect === 'opens' || effect === 'assumes_resolved') ??
+    entries.find(({ source }) => isOpenEvent(source)) ??
+    entries[0]!
   ).source;
   const open = closer === null;
   const state: State = isTonight(opener, input)
@@ -195,12 +206,15 @@ function tomorrowFlags(entries: Entry[], input: Input): string[] {
   });
 }
 
+const nameRooms = (rooms: string[]): string => `Room${rooms.length > 1 ? 's' : ''} ${rooms.join(', ')}`;
+
 function deadlineOf(issue: DraftIssue, byId: Map<string, Source>, input: Input) {
   const flags: string[] = [];
   let overdue = false;
   if (!issue.deadline) return { flags, overdue };
-  const { count, unit, startRefs } = issue.deadline;
-  for (const ref of startRefs) {
+  const { count, unit, starts } = issue.deadline;
+  const past = new Map<string, boolean>();
+  for (const { ref, rooms } of starts) {
     const start = byId.get(ref)!;
     if (unit === 'nights') {
       const local = localTime(start.at!, input.offset);
@@ -211,12 +225,16 @@ function deadlineOf(issue: DraftIssue, byId: Map<string, Source>, input: Input) 
     const due = start.at! + count * (unit === 'days' ? DAY : HOUR);
     const passed = due <= input.cutoff;
     overdue ||= passed;
-    const from = start.kind === 'log' ? 'the end of that shift' : 'the time it was logged';
-    flags.push(
-      `${count} ${unit} counted from ${from} in ${ref}, ${formatTime(start.at!, input.offset)}, ` +
-        `${passed ? 'ended' : 'end'} on ${formatTime(due, input.offset)}.`,
-    );
+    for (const room of rooms) past.set(room, passed && (past.get(room) ?? true));
+    const from = `${start.kind === 'log' ? 'the end of the shift in ' : ''}${ref} (${formatTime(start.at!, input.offset)})`;
+    const who = rooms.length > 0 ? `${nameRooms(rooms)}: the` : 'The';
+    flags.push(`${who} limit of ${count} ${unit}, counted from ${from}, ${passed ? 'passed' : 'ends'} on ${formatTime(due, input.offset)}.`);
   }
+  // A room with several possible starts is overdue only if all of them have passed.
+  const late = [...past.keys()].filter((room) => past.get(room));
+  const missed = [...factsIn(issue.text).room].filter((room) => !past.has(room));
+  if (late.length > 0 && missed.length > 0) flags.push(`No deadline was worked out for ${nameRooms(missed).toLowerCase()}.`);
+  if (late.length > 0) flags.unshift(`Overdue: ${nameRooms(late).toLowerCase()} ${late.length > 1 ? 'are' : 'is'} past the limit of ${count} ${unit}.`);
   return { flags, overdue };
 }
 
@@ -281,7 +299,7 @@ const HEDGE = /\b(?:assum\w*|presum\w*|probably|hopefully|seems?|I think)\b|估�
 function problemsWith(issue: DraftIssue, input: Input, byId: Map<string, Source>): string[] {
   const refs = issue.entries.map(({ ref }) => ref);
   const unknown = refs.filter((ref) => !byId.has(ref));
-  if (unknown.length > 0) return [`it cites ${unknown.join(', ')}, which is not an entry before the cutoff`];
+  if (unknown.length > 0) return [`it cites ${unknown.map((ref) => ref.slice(0, 60)).join(', ')}, which is not an entry before the cutoff`];
   if (refs.length === 0) return ['it cites no entry'];
   if (new Set(refs).size !== refs.length) return ['it cites the same entry twice'];
 
@@ -307,12 +325,17 @@ function problemsWith(issue: DraftIssue, input: Input, byId: Map<string, Source>
   });
 
   if (issue.deadline) {
-    const { count, ruleRef, startRefs } = issue.deadline;
-    if (![ruleRef, ...startRefs].every((ref) => refs.includes(ref)) || startRefs.length === 0) {
+    const { count, ruleRef, starts } = issue.deadline;
+    if (![ruleRef, ...starts.map(({ ref }) => ref)].every((ref) => refs.includes(ref)) || starts.length === 0) {
       return [...problems, 'its deadline uses an entry that it does not cite'];
     }
     if (!factsIn(byId.get(ruleRef)!.text).number.has(String(count))) problems.push(`${ruleRef} does not state a deadline of ${count}`);
-    if (startRefs.some((ref) => byId.get(ref)!.at === null)) return [...problems, 'its deadline starts from an undated entry'];
+    for (const { ref, rooms } of starts) {
+      const { room: own, text } = byId.get(ref)!;
+      const { number } = factsIn(text);
+      if (rooms.some((room) => room !== own && !number.has(room.toLowerCase()))) problems.push(`its deadline names a room that ${ref} does not mention`);
+    }
+    if (starts.some(({ ref }) => byId.get(ref)!.at === null)) return [...problems, 'its deadline starts from an undated entry'];
   }
 
   const corpus = [
@@ -321,14 +344,12 @@ function problemsWith(issue: DraftIssue, input: Input, byId: Map<string, Source>
     ...deadlineOf(issue, byId, input).flags,
     formatTime(input.cutoff, input.offset),
   ].join('\n');
-  const guests = new Set(input.sources.flatMap(({ guest }) => (guest?.trim() ? [guest] : [])));
   for (const written of [issue.text, ...issue.flags]) {
     const claim = refs.reduce((text, ref) => text.replaceAll(ref, ' '), written);
     const missing = unsupported(claim, corpus);
     if (missing.length > 0) problems.push(`its cited entries do not contain ${missing.join(', ')}`);
-    for (const guest of guests) {
-      if (claim.includes(guest) && !corpus.includes(guest)) problems.push(`${guest} is not in its cited entries`);
-    }
+    const stranger = input.sources.find(({ guest }) => guest?.trim() && claim.includes(guest) && !corpus.includes(guest));
+    if (stranger) problems.push(`it names the guest of ${stranger.id}, which it does not cite`);
     if (/\b(?:tomorrow|yesterday)\b/i.test(claim.replace(/"[^"]*"|“[^”]*”/g, ' '))) {
       problems.push('it uses "tomorrow" or "yesterday" as its own word instead of quoting the entry');
     }
@@ -397,9 +418,6 @@ function assemble(input: Input, ranked: { item: Item; category: Category | null 
   };
 }
 
-/** For a feed with nothing before the cutoff. It always carries a warning. */
-export const emptyHandover = (input: Input): Handover => assemble(input, [], [], []);
-
 function build(input: Input, draft: Draft): { handover: Handover; problems: string[] } {
   const byId = new Map(input.sources.map((source) => [source.id, source]));
   const cited = new Set(draft.issues.flatMap(({ entries }) => entries.map(({ ref }) => ref)));
@@ -435,7 +453,7 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
     const sources = entries.map(({ source }) => source);
     if (found.length > 0) {
       const name = sources.map(({ id }) => id).join(', ') || 'no valid entry';
-      problems.push(`Issue "${issue.text}" (${name}) was rejected: ${found.join('; ')}.`);
+      problems.push(`The issue citing ${name} was rejected: ${found.join('; ')}.`);
       if (sources.length > 0) {
         ranked.push({ item: originalItem(sources, issue.category, input), category: issue.category });
         warnings.push(`The summary of ${name} failed its source check; the original text is shown.`);
@@ -458,9 +476,10 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
         state: thread.state,
         refs: sources.map(({ id }) => id),
         flags: [
+          ...(thread.open ? deadline.flags : []),
           ...issue.flags,
           ...thread.flags,
-          ...(thread.open ? [...deadline.flags, ...tomorrowFlags(entries, input)] : []),
+          ...(thread.open ? tomorrowFlags(entries, input) : []),
         ],
         evidence: issue.entries.map(({ ref, quote }) => ({ ref, quote })),
         since: thread.since,
@@ -487,16 +506,23 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
   };
 }
 
+/** `problems` describe the returned handover. `retryReasons` say why a second attempt was needed, even if it fixed everything. */
+export interface Generated { handover: Handover; problems: string[]; retryReasons: string[]; attempts: number }
+
 /**
  * Asks the model once, and once more with the reasons if anything was wrong. An unusable response twice is an error,
  * a usable one with rejected items is shown with the original text in their place.
  */
-export async function generate(input: Input, model: Model): Promise<{ handover: Handover; problems: string[] }> {
-  if (input.sources.length === 0) return { handover: emptyHandover(input), problems: [] };
+export async function generate(input: Input, model: Model): Promise<Generated> {
+  if (input.sources.length === 0) return { handover: assemble(input, [], [], []), problems: [], retryReasons: [], attempts: 0 };
   let best: ReturnType<typeof build> | null = null;
   const failures: string[] = [];
   let feedback: string[] = [];
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  let retryReasons: string[] = [];
+  let attempts = 0;
+  while (attempts < 2) {
+    attempts++;
+    retryReasons = feedback;
     try {
       const result = build(input, parseDraft(await model(input, feedback)));
       if (!best || result.problems.length < best.problems.length) best = result;
@@ -508,5 +534,5 @@ export async function generate(input: Input, model: Model): Promise<{ handover: 
     }
   }
   if (!best) throw new GenerationError(failures);
-  return { handover: best.handover, problems: [...failures, ...best.problems] };
+  return { ...best, retryReasons, attempts };
 }
