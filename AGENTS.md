@@ -47,9 +47,10 @@ The model never sets `state` or `priority`.
 
 **Failure**
 - Bad input returns `4xx`.
-- If the whole model response is unusable (API error, refusal, cut-off output, schema failure, or a hijacked result that ignores the feed), retry once, then return `502`.
+- If the whole model response is unusable (API error, refusal, cut-off output, schema failure, or a hijacked result), retry once, then return `502`.
+- A result counts as hijacked when it ignores more than half of the entries that need reporting: events not marked resolved, and log lines with a number in them.
 - If a single item fails its checks, retry once, then show its source text marked as not summarised.
-- An empty feed returns `200` with a warning. A non-empty feed never returns an empty `200`.
+- A feed with nothing before the cutoff returns `200` with a warning, without calling the model. Any other feed never returns an empty `200`.
 
 ## Model
 
@@ -62,6 +63,7 @@ The model never sets `state` or `priority`.
 
 - Node 26, TypeScript run directly by Node: no build script, and only syntax that can be erased.
 - Relative imports use the `.ts` extension.
+- `src/input.ts` validates and splits the feed. `src/build.ts` checks the model draft and builds the handover.
 - `api/` holds Vercel functions. `vercel.json` maps `/handover` and `/health` to them.
 - Keep `public/`. Without it, Vercel serves the whole repo as static files.
 - Logs are one JSON object per line with the hotel ID, morning, request ID and reason. Never log secrets or full guest text.
