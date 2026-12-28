@@ -13,11 +13,11 @@ I built one service with two ways in: `POST /handover` for JSON, and a browser p
 | `src/build.ts` | Checks Claude's draft against the sources, then sets state, priority, deadlines and order |
 | `src/handler.ts` | Connects the three and writes one JSON log line per request |
 | `public/index.html` | Date picker, source viewer, loading, error and retry states |
-| `eval/run.ts` | Runs real Claude calls for 29 and 30 May and compares them with my expected handovers in `eval/golden/` |
+| `eval/run.ts` | Runs real Claude calls for 29 and 30 May and compares them with the expected handovers in `eval/golden/` |
 
 The main decision is who decides what. Claude reads messy text in any language: it groups entries, says what each entry does to an issue, picks a category from a fixed list and writes the English. Code decides everything that must not vary or be argued with: state, priority, dates, and whether Claude's output is accepted.
 
-I wrote the expected handovers before any code, and deployed an empty skeleton before the real logic.
+Claude drafted the expected handovers from my direction, and I reviewed and corrected them before any code. I deployed an empty skeleton before the real logic.
 
 **Skipped on purpose:**
 
@@ -25,7 +25,7 @@ I wrote the expected handovers before any code, and deployed an empty skeleton b
 - **Login and rate limiting.** The endpoint is public so that you can `curl` it. Each real request costs a Claude call.
 - **Caching.** Every request generates a new handover, in 30 to 45 seconds, or about 70 if it needs a retry. Leaving a page cancels the wait in the browser, but the server still finishes the call.
 - **A second Claude call as fact-checker.** It would add time and cost to every request. See the limits in section 3.
-- **Automated browser tests.** I checked the page by hand in a browser. The only automated page tests are that it uses no HTML-writing APIs and that its copy of the sample feed matches `data/`.
+- **Automated browser tests.** Claude checked the page in a real browser: loading, errors, retry, changing dates and phone width. The only automated page tests are that it uses no HTML-writing APIs and that its copy of the sample feed matches `data/`.
 
 ## 2. Reconciling across nights
 
@@ -101,7 +101,7 @@ I chose to document the splitting and borderline cases instead of changing the p
 
 ## 4. Where AI helped, and one thing I verified
 
-AI helped most by reviewing my expected handovers before any code existed. I had marked only room 204's passport as late. The review compared the timestamps and showed that all four were past 48 hours. I corrected it in `bad684c`.
+AI helped most with the expected handovers, before any code existed. Claude drafted them and I reviewed them. The draft marked only room 204's passport as late. A second review, in a new Claude session, compared the timestamps and showed that all four were past 48 hours. The fix is in `bad684c`.
 
 **The change I verified: overdue passports.**
 
