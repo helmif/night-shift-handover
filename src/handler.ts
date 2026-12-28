@@ -35,6 +35,7 @@ export async function handleHandover(request: Request, model: Model = askClaude,
       retryReasons: result.retryReasons,
       items: { act: count('act'), pending: count('pending'), fyi: count('fyi') },
       notSummarised: result.handover.items.filter((item) => !item.summarised).length,
+      decisions: result.decisions,
     };
     response = Response.json(result.handover);
   } catch (error) {

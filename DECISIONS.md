@@ -1,6 +1,6 @@
 # Decisions
 
-**Time:** started 20:20, stopped about 22:10 (UTC+7), 28 December 2026. One sitting.
+**Time:** started 20:20, stopped about 22:10 (UTC+7), 28 December 2026. One sitting. A review straight after it, until about 22:25, fixed six gaps on unseen logs. Section 3 lists them.
 
 ## 1. What I built and what I skipped
 
@@ -55,9 +55,9 @@ Claude links entries to an issue and labels each one: `opens`, `updates`, `resol
 
 1. Every source ID must exist and fall before the cutoff. Later entries are removed before Claude sees them.
 2. Every cited source needs a quote that is an exact part of the original text.
-3. Every digit-based number, room, time, date, weekday and amount must appear in a cited source or be computed by code.
+3. Every digit-based number, room, time, date, weekday and amount must appear in a cited source or be computed by code. A source may give it in words or in another language, such as "three", 三 or 星期六.
 4. An item cannot name a guest from an event it does not cite.
-5. Every entry is accounted for: in an item, or listed under `notShown`. Code adds back anything that Claude left out.
+5. Every entry is accounted for: in an item, or listed under `notShown`. Code adds back anything that Claude left out. If a log paragraph mentions "Room 6" and no item citing it does, code shows the paragraph as its own item.
 
 If a check fails, Claude gets one retry with the reasons. If an item fails again, the manager sees the original text marked "Not summarised". If the whole response is unusable, the API returns `502`, never an empty handover.
 
@@ -69,9 +69,20 @@ This has already caught a real error. In one live 29 May run, the first draft pu
 
 **What I tested:**
 
-- 44 offline tests, using a fake model.
+- 52 offline tests, using a fake model.
 - An invented hotel in another timezone (`-05:00`) with Spanish, Indonesian, Chinese and English entries, a false "resolved" status, an injection and an HTML payload. All 15 checks passed in one run. The script is not in the repo.
 - 29 and 30 May twice each. Both 30 May runs had the same items, priorities, states and sources. The 29 May runs differed as described below.
+
+**Fixed in the review.** Each gap was reproduced with a fake model reply, and each fix started with a failing test:
+
+- A paragraph with several problems counted as covered when only one was reported.
+- A feed with entries could return no items and no warning.
+- Correct translations of weekdays, hours and number words were rejected, so the manager saw the original text instead.
+- Room numbers such as 12A were always rejected.
+- Headings such as "09/03/2026" were not read, so entries from after the cutoff could be included.
+- The log gave counts, but not why an item got its priority.
+
+The prompt did not change. One real `npm run eval` after these fixes matched 12 of 13 items for 29 May and 17 of 18 for 30 May, with no retry and no rejected item. The only miss on both mornings was the `evt_0004` source. The six cases themselves are covered by fake model replies, not by real Claude calls.
 
 **Limits:**
 
@@ -80,7 +91,10 @@ This has already caught a real error. In one live 29 May run, the first draft pu
 - **Splitting.** The number of items can vary. One 29 May run split room 220 into two items, one for the refund and one for the invoice, both from `evt_0017`. No fact or action was lost.
 - **Borderline entries.** The relief worker's remark that the front-desk system was down appears as an `fyi` item in some runs and under `notShown` in others.
 - **Missing context source.** The passport item often does not cite `evt_0004`, which shows that room 210 was occupied on 26 May.
-- **Date headings.** Free-text headings are read in English, Indonesian, Malay and Chinese formats. "Noche del 9 de enero" is not. Its entries are kept and marked undated with a warning, so an entry from after the cutoff could be included.
+- **Several problems in one paragraph.** The check for missed ones needs "Room 6", "kamar 6" or "6号房". A bare "309" or a problem without a room can still be missed.
+- **Number notation.** A summary that changes the notation, such as "0230 hrs" to 02:30 or "$100" to SGD 100, is rejected and the original text is shown. Number words and weekdays are read in English, Indonesian, Malay and Chinese only.
+- **Day and month order.** "9/3" can be March or September. Code reads the whole log one way, choosing dates close to the requested morning, and warns when both ways are possible.
+- **Date headings.** Free-text headings are read as numbers and in English, Indonesian, Malay and Chinese formats. "Noche del 9 de enero" and "Monday night" are not. Their entries are kept and marked undated with a warning, so an entry from after the cutoff could be included.
 - **Hedged fixes.** The code check for words like "probably fixed" covers only English and Chinese. Other languages rely on Claude.
 
 I chose to document the splitting and borderline cases instead of changing the prompt at the end. No facts were lost, and a late prompt change could have broken something that worked.
@@ -104,7 +118,7 @@ AI helped most by reviewing my expected handovers before any code existed. I had
 2. **Storage and closing items.** Save each handover, let managers close items, and feed that into the next morning. This would also stop repeat requests from paying for the same result.
 3. **Login and rate limiting,** per hotel, before any real guest data goes in.
 4. **More date-heading languages,** starting with Spanish.
-5. **Split `src/build.ts`.** At 538 lines it holds the draft schema, state rules, date rules, grounding checks and assembly. Each could be its own module.
+5. **Split `src/build.ts`.** At 616 lines it holds the draft schema, state rules, date rules, grounding checks and assembly. Each could be its own module.
 6. **Larger eval.** Put the invented-hotel and repeat checks in the repo and run them on a schedule, with alerts on `502`s, retries and "Not summarised" items.
 
 ## 6. One thing that surprised me

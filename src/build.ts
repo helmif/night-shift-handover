@@ -1,4 +1,4 @@
-import { DAY, HOUR, HttpError, findDates, formatDay, formatTime, isObject, isoDay, localTime } from './input.ts';
+import { DAY, HOUR, HttpError, findDates, findWeekdays, formatDay, formatTime, holdsNumber, isObject, isoDay, localTime } from './input.ts';
 import type { Input, Source } from './input.ts';
 
 type Priority = 'act' | 'pending' | 'fyi';
@@ -64,6 +64,17 @@ export interface Handover {
   /** Entries with nothing to act on that are not items, kept so nothing disappears silently. */
   notShown: string[];
   warnings: string[];
+}
+
+/** How one item got its state and priority. For the log only, so it holds no entry text. */
+export interface Decision {
+  /** What the model said each entry does. null when code added the entry. */
+  entries: Record<string, Effect | null>;
+  category: Category | null;
+  overdue: boolean;
+  state: State;
+  priority: Priority;
+  summarised: boolean;
 }
 
 export type Model = (input: Input, feedback: string[]) => Promise<unknown>;
@@ -206,7 +217,7 @@ function tomorrowFlags(entries: Entry[], input: Input): string[] {
   });
 }
 
-const nameRooms = (rooms: string[]): string => `Room${rooms.length > 1 ? 's' : ''} ${rooms.join(', ')}`;
+const nameRooms = (rooms: string[]): string => `room${rooms.length > 1 ? 's' : ''} ${rooms.join(', ')}`;
 
 function deadlineOf(issue: DraftIssue, byId: Map<string, Source>, input: Input) {
   const flags: string[] = [];
@@ -227,21 +238,62 @@ function deadlineOf(issue: DraftIssue, byId: Map<string, Source>, input: Input) 
     overdue ||= passed;
     for (const room of rooms) past.set(room, passed && (past.get(room) ?? true));
     const from = `${start.kind === 'log' ? 'the end of the shift in ' : ''}${ref} (${formatTime(start.at!, input.offset)})`;
-    const who = rooms.length > 0 ? `${nameRooms(rooms)}: the` : 'The';
+    const who = rooms.length > 0 ? `${nameRooms(rooms).replace('r', 'R')}: the` : 'The';
     flags.push(`${who} limit of ${count} ${unit}, counted from ${from}, ${passed ? 'passed' : 'ends'} on ${formatTime(due, input.offset)}.`);
   }
   // A room with several possible starts is overdue only if all of them have passed.
   const late = [...past.keys()].filter((room) => past.get(room));
-  const missed = [...factsIn(issue.text).room].filter((room) => !past.has(room));
-  if (late.length > 0 && missed.length > 0) flags.push(`No deadline was worked out for ${nameRooms(missed).toLowerCase()}.`);
-  if (late.length > 0) flags.unshift(`Overdue: ${nameRooms(late).toLowerCase()} ${late.length > 1 ? 'are' : 'is'} past the limit of ${count} ${unit}.`);
+  const counted = new Set([...past.keys()].map((room) => room.toLowerCase()));
+  const missed = [...factsIn(issue.text).room].filter((room) => !counted.has(room)).map((room) => room.toUpperCase());
+  if (late.length > 0 && missed.length > 0) flags.push(`No deadline was worked out for ${nameRooms(missed)}.`);
+  if (late.length > 0) flags.unshift(`Overdue: ${nameRooms(late)} ${late.length > 1 ? 'are' : 'is'} past the limit of ${count} ${unit}.`);
   return { flags, overdue };
 }
 
 // ---------- Grounding checks ----------
 
-const HOUR_WORD = /(\d{1,2})\s*[点點时時]|\b(?:jam|pukul)\s+(\d{1,2})(?![:.\d])/gi;
-const ROOMS = /\brooms?\s+(\d+(?:\s*(?:,|&|and|or)\s*(?:and\s+|or\s+)?\d+)*)/gi;
+const HOUR_WORD = /(\d{1,2})\s*[点點时時](?:\s*(半)|\s*(\d{1,2})\s*分)?|\b(?:jam|pukul)\s+(\d{1,2})(?![:.\d])/gi;
+const ROOM_ID = '[A-Z]?\\d+[A-Z]?\\b';
+const ROOMS = new RegExp(
+  `\\b(?:rooms?|kamar|bilik)\\s+(${ROOM_ID}(?:\\s*(?:,|&|and|or)\\s*(?:and\\s+|or\\s+)?${ROOM_ID})*)|\\b(${ROOM_ID})\\s*[号號]?\\s*房`,
+  'gi',
+);
+
+// shortcut: number words in English, Indonesian, Malay and Chinese, like the dates in input.ts. Hundreds only in Chinese.
+const ONES = new Map<string, number>([['lapan', 8]]);
+for (const words of [
+  'one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen',
+  'satu dua tiga empat lima enam tujuh delapan sembilan sepuluh sebelas',
+]) words.split(' ').forEach((word, index) => ONES.set(word, index + 1));
+const TENS = ['twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
+const ONE = `(${[...ONES.keys()].join('|')})`;
+const TENS_WORD = new RegExp(`\\b(${TENS.join('|')})(?:[-\\s]${ONE})?\\b`, 'gi');
+const MALAY_TENS = new RegExp(`\\b${ONE}\\s+(?:(belas)|puluh(?:\\s+${ONE})?)\\b`, 'gi');
+const ONE_WORD = new RegExp(`\\b${ONE}\\b`, 'gi');
+
+function hanNumber(word: string): string {
+  const digits = [...word].map((char) => '零一二三四五六七八九'.indexOf(char.replace('〇', '零').replace(/[两兩]/, '二')));
+  if (!/[十百]/.test(word)) return digits.join('');
+  let total = 0;
+  let digit = 0;
+  [...word].forEach((char, index) => {
+    if (char === '十' || char === '百') {
+      total += (digit || 1) * (char === '十' ? 10 : 100);
+      digit = 0;
+    } else digit = digits[index]!;
+  });
+  return String(total + digit);
+}
+
+/** Rewrites number words as digits, so "three" or 三 in a source supports a 3 in the summary. Only sources get this. */
+function wordsToDigits(text: string): string {
+  const value = (word?: string) => (word ? ONES.get(word.toLowerCase())! : 0);
+  return findWeekdays(text).rest
+    .replace(TENS_WORD, (_, tens: string, one?: string) => String((TENS.indexOf(tens.toLowerCase()) + 2) * 10 + value(one)))
+    .replace(MALAY_TENS, (_, one: string, belas?: string, more?: string) => String(belas ? 10 + value(one) : value(one) * 10 + value(more)))
+    .replace(ONE_WORD, (word) => String(value(word)))
+    .replace(/[零〇一二两兩三四五六七八九十百]+/g, hanNumber);
+}
 
 /** Pulls every checkable value out of a text, each kind in its own set. */
 export function factsIn(text: string) {
@@ -256,8 +308,9 @@ export function factsIn(text: string) {
   }
   for (const match of rest.matchAll(HOUR_WORD)) {
     // The half of the day is in words we do not parse, so either reading is allowed.
-    const hour = Number(match[1] ?? match[2]);
-    for (const h of [hour, hour + 12]) facts.time.add(`${String(h % 24).padStart(2, '0')}:00`);
+    const hour = Number(match[1] ?? match[4]);
+    const minutes = match[2] ? '30' : (match[3] ?? '00').padStart(2, '0');
+    for (const h of [hour, hour + 12]) facts.time.add(`${String(h % 24).padStart(2, '0')}:${minutes}`);
   }
   const plain = rest
     .replace(/\b(\d{1,2})(?::(\d{2}))?\s*([ap])\.?m\b\.?|\b(\d{1,2}):(\d{2})(?::\d{2})?\b/gi, (_, h, m, half, h24, m24) => {
@@ -269,17 +322,19 @@ export function factsIn(text: string) {
       facts.amount.add(`${code ?? symbol} ${Number(value.replaceAll(',', ''))}`);
       return ' ';
     });
-  for (const match of plain.matchAll(ROOMS)) for (const room of match[1]!.match(/\d+/g)!) facts.room.add(room);
+  for (const match of plain.matchAll(ROOMS)) for (const room of (match[1] ?? match[2]!).match(/[A-Z]?\d+[A-Z]?/gi)!) facts.room.add(room.toLowerCase());
   for (const match of plain.matchAll(/[A-Za-z_]*\d\w*/g)) {
     facts.number.add(match[0].toLowerCase().replace(/^(\d+)(?:st|nd|rd|th)$/, '$1'));
   }
-  for (const match of text.matchAll(/\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:s|nes|rs|ur)?(?:day)?\b/g)) facts.weekday.add(match[1]!);
+  for (const day of findWeekdays(text).days) facts.weekday.add(day);
   return facts;
 }
 
+const sourceFacts = (text: string) => factsIn(`${text}\n${wordsToDigits(text)}`);
+
 function unsupported(text: string, corpus: string): string[] {
   const claimed = factsIn(text);
-  const known = factsIn(corpus);
+  const known = sourceFacts(corpus);
   const numbers = new Set([...known.number, ...known.year]);
   const amounts = new Set([...known.amount].map((amount) => amount.split(' ')[1]!));
   return [
@@ -329,7 +384,7 @@ function problemsWith(issue: DraftIssue, input: Input, byId: Map<string, Source>
     if (![ruleRef, ...starts.map(({ ref }) => ref)].every((ref) => refs.includes(ref)) || starts.length === 0) {
       return [...problems, 'its deadline uses an entry that it does not cite'];
     }
-    if (!factsIn(byId.get(ruleRef)!.text).number.has(String(count))) problems.push(`${ruleRef} does not state a deadline of ${count}`);
+    if (!sourceFacts(byId.get(ruleRef)!.text).number.has(String(count))) problems.push(`${ruleRef} does not state a deadline of ${count}`);
     for (const { ref, rooms } of starts) {
       const { room: own, text } = byId.get(ref)!;
       const { number } = factsIn(text);
@@ -365,6 +420,8 @@ const toEntries = (issue: DraftIssue, input: Input): Entry[] =>
 
 // ---------- Assembly ----------
 
+interface Ranked { item: Item; category: Category | null; issue: DraftIssue | null; overdue: boolean }
+
 /** Shows entries word for word. The model's grouping is not trusted, so one open entry keeps it all open. */
 function originalItem(sources: Source[], category: Category | null, input: Input): Item {
   const entries = sources.map((source): Entry => ({
@@ -386,7 +443,7 @@ function originalItem(sources: Source[], category: Category | null, input: Input
   };
 }
 
-function assemble(input: Input, ranked: { item: Item; category: Category | null }[], notShown: string[], warnings: string[]): Handover {
+function assemble(input: Input, ranked: Ranked[], notShown: string[], warnings: string[]): Handover {
   const priorities: Priority[] = ['act', 'pending', 'fyi'];
   const categories = Object.keys(CATEGORIES);
   const rank = ({ item, category }: (typeof ranked)[number]) =>
@@ -401,6 +458,9 @@ function assemble(input: Input, ranked: { item: Item; category: Category | null 
     all.push(`The feed has no entries up to ${formatTime(input.cutoff, input.offset)}; verify the feed.`);
   } else if (!input.sources.some((source) => isTonight(source, input))) {
     all.push('No entries were received for the most recent shift; verify the feed.');
+  }
+  if (items.length === 0 && input.sources.length > 0) {
+    all.push('No items were found. This does not mean the night was clear; read the entries that were left out.');
   }
   if (undated.length > 0) {
     all.push(`No date could be read for ${undated.map(({ id }) => id).join(', ')}. They may be from after this shift.`);
@@ -418,7 +478,7 @@ function assemble(input: Input, ranked: { item: Item; category: Category | null 
   };
 }
 
-function build(input: Input, draft: Draft): { handover: Handover; problems: string[] } {
+function build(input: Input, draft: Draft): { handover: Handover; decisions: Decision[]; problems: string[] } {
   const byId = new Map(input.sources.map((source) => [source.id, source]));
   const cited = new Set(draft.issues.flatMap(({ entries }) => entries.map(({ ref }) => ref)));
 
@@ -426,19 +486,19 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
   const chatter = new Set(
     draft.notOperational.filter((ref) => {
       const source = byId.get(ref);
-      return source?.kind === 'log' && !/\p{N}/u.test(findDates(source.text).rest);
+      return source?.kind === 'log' && !holdsNumber(source.text);
     }),
   );
   const omitted = input.sources.filter(({ id }) => !cited.has(id) && !chatter.has(id));
   const mustReport = input.sources.filter(
-    (source) => isOpenEvent(source) || (source.kind === 'log' && /\p{N}/u.test(findDates(source.text).rest)),
+    (source) => isOpenEvent(source) || (source.kind === 'log' && holdsNumber(source.text)),
   );
   const ignored = mustReport.filter(({ id }) => !cited.has(id));
   if (ignored.length * 2 > mustReport.length) {
     throw new Error(`The response ignores ${ignored.length} of ${mustReport.length} entries that need reporting.`);
   }
 
-  const ranked: Parameters<typeof assemble>[1] = [];
+  const ranked: Ranked[] = [];
   const notShown = input.sources.filter(({ id }) => chatter.has(id) && !cited.has(id)).map(({ id }) => id);
   const warnings: string[] = [];
   const problems: string[] = [];
@@ -455,7 +515,7 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
       const name = sources.map(({ id }) => id).join(', ') || 'no valid entry';
       problems.push(`The issue citing ${name} was rejected: ${found.join('; ')}.`);
       if (sources.length > 0) {
-        ranked.push({ item: originalItem(sources, issue.category, input), category: issue.category });
+        ranked.push({ item: originalItem(sources, issue.category, input), category: issue.category, issue, overdue: false });
         warnings.push(`The summary of ${name} failed its source check; the original text is shown.`);
       } else {
         warnings.push('One generated statement had no valid source and was removed.');
@@ -470,6 +530,8 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
     const deadline = deadlineOf(issue, byId, input);
     ranked.push({
       category: issue.category,
+      issue,
+      overdue: thread.open && deadline.overdue,
       item: {
         text: issue.text,
         priority: priorityOf(thread.open, issue.category, entries, deadline.overdue),
@@ -494,27 +556,43 @@ function build(input: Input, draft: Draft): { handover: Handover; problems: stri
       notShown.push(source.id);
       continue;
     }
-    ranked.push({ item, category: null });
+    ranked.push({ item, category: null, issue: null, overdue: false });
     problems.push(`${source.id} is in no issue.`);
     warnings.push(`${source.id} was missing from the summary; the original text is shown.`);
   }
 
+  // A log paragraph can hold several problems, so citing it once does not cover all of it.
+  // shortcut: only rooms written as "Room 5", "kamar 5" or "5号房" are checked, split paragraphs by topic if bare numbers matter.
+  for (const source of input.sources.filter(({ id, kind }) => kind === 'log' && cited.has(id))) {
+    const told = ranked.filter(({ item }) => item.refs.includes(source.id)).flatMap(({ item }) => [item.text, ...item.flags]);
+    const { number } = factsIn(told.join('\n'));
+    const untold = [...factsIn(source.text).room].filter((room) => !number.has(room)).map((room) => room.toUpperCase());
+    if (untold.length === 0) continue;
+    ranked.push({ item: originalItem([source], null, input), category: null, issue: null, overdue: false });
+    problems.push(`${source.id} mentions ${nameRooms(untold)}, but no issue citing it does.`);
+    warnings.push(`The summary of ${source.id} leaves out ${nameRooms(untold)}; the original text is also shown.`);
+  }
+
   const shown = new Set(ranked.flatMap(({ item }) => item.refs));
   return {
+    decisions: ranked.map(({ item: { refs, state, priority, summarised }, category, issue, overdue }) => ({
+      entries: Object.fromEntries(refs.map((ref) => [ref, issue?.entries.find((entry) => entry.ref === ref)?.effect ?? null])),
+      category, overdue, state, priority, summarised,
+    })),
     handover: assemble(input, ranked, [...new Set(notShown)].filter((id) => !shown.has(id)), warnings),
     problems,
   };
 }
 
 /** `problems` describe the returned handover. `retryReasons` say why a second attempt was needed, even if it fixed everything. */
-export interface Generated { handover: Handover; problems: string[]; retryReasons: string[]; attempts: number }
+export interface Generated { handover: Handover; decisions: Decision[]; problems: string[]; retryReasons: string[]; attempts: number }
 
 /**
  * Asks the model once, and once more with the reasons if anything was wrong. An unusable response twice is an error,
  * a usable one with rejected items is shown with the original text in their place.
  */
 export async function generate(input: Input, model: Model): Promise<Generated> {
-  if (input.sources.length === 0) return { handover: assemble(input, [], [], []), problems: [], retryReasons: [], attempts: 0 };
+  if (input.sources.length === 0) return { handover: assemble(input, [], [], []), decisions: [], problems: [], retryReasons: [], attempts: 0 };
   let best: ReturnType<typeof build> | null = null;
   const failures: string[] = [];
   let feedback: string[] = [];

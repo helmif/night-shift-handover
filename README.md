@@ -60,4 +60,4 @@ npm run eval         # real, paid Claude calls for 29 and 30 May, compared with 
 
 ## Debug a bad handover
 
-Each request writes one JSON log line with the hotel ID, morning, status, duration, number of attempts and the reasons for any rejection. The response header `x-request-id` matches `requestId` in the log. Logs name entry IDs, never entry text or guest names.
+Each request writes one JSON log line with the hotel ID, morning, status, duration, number of attempts and the reasons for any rejection. `decisions` shows how each item got its place: what Claude said each entry does, the category it chose, whether a deadline has passed, and the state and priority that code worked out. The response header `x-request-id` matches `requestId` in the log. Logs name entry IDs, never entry text or guest names.

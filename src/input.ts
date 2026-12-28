@@ -102,9 +102,14 @@ export const formatTime = (time: number, offset: number): string => {
   return `${longDay.format(local)} ${local.toISOString().slice(11, 16)}`;
 };
 
-// shortcut: month names in English, Indonesian and Malay plus 5月27日, add locales when hotels need them.
+// shortcut: day and month names in English, Indonesian and Malay plus 5月27日 and 星期六, add locales when hotels need them.
 const MONTHS = new Map<string, number>([['sept', 9]]);
+const SHORT_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const WEEKDAYS = new Map<string, string>([['tues', 'Tue'], ['thur', 'Thu'], ['thurs', 'Thu'], ...SHORT_DAYS.map((day) => [day.toLowerCase(), day] as const)]);
 for (const locale of ['en', 'id', 'ms']) {
+  const weekday = new Intl.DateTimeFormat(locale, { weekday: 'long', timeZone: 'UTC' });
+  // 1 February 2026 is a Sunday.
+  SHORT_DAYS.forEach((day, index) => WEEKDAYS.set(weekday.format(Date.UTC(2026, 1, 1 + index)).toLowerCase(), day));
   for (const month of ['long', 'short'] as const) {
     const format = new Intl.DateTimeFormat(locale, { month, timeZone: 'UTC' });
     for (let index = 0; index < 12; index++) {
@@ -113,10 +118,11 @@ for (const locale of ['en', 'id', 'ms']) {
   }
 }
 const MONTH = [...MONTHS.keys()].sort((a, b) => b.length - a.length).join('|');
+const WEEKDAY = new RegExp(`\\b(${[...WEEKDAYS.keys()].join('|')})\\b|(?:星期|周|週|礼拜|禮拜)([一二三四五六日天])`, 'gi');
 const NTH = '(?:st|nd|rd|th)?';
 const DATE = new RegExp(
   [
-    '(?<y1>\\d{4})-(?<m1>\\d{2})-(?<d1>\\d{2})(?!\\d)',
+    '(?<y1>\\d{4})[-/.](?<m1>\\d{1,2})[-/.](?<d1>\\d{1,2})(?!\\d)',
     '(?<m2>\\d{1,2})\\s*月\\s*(?<d2>\\d{1,2})\\s*[日号號]',
     `(?:\\b(?<from>\\d{1,2})${NTH}\\s*(?:-|–|/|to|or|and)\\s*)?\\b(?<d3>\\d{1,2})${NTH}\\s+(?<m3>${MONTH})\\b(?:,?\\s+(?<y3>\\d{4})\\b)?`,
     `\\b(?<m4>${MONTH})\\s+(?<d4>\\d{1,2})${NTH}\\b(?!:)(?:,?\\s+(?<y4>\\d{4})\\b)?`,
@@ -132,7 +138,7 @@ export function findDates(text: string): { dates: FoundDate[]; rest: string } {
   const rest = text.replace(DATE, (match: string, ...args: unknown[]) => {
     const g = args.at(-1) as Record<string, string | undefined>;
     const name = g.m3 ?? g.m4;
-    if (name && name[0] === name[0]!.toLowerCase()) return match; // "3 may be", not a month
+    if (name && name.length < 4 && name[0] === name[0]!.toLowerCase()) return match; // "3 may be", not a month
     const month = name ? MONTHS.get(name.toLowerCase())! : Number(g.m1 ?? g.m2);
     const day = Number(g.d1 ?? g.d2 ?? g.d3 ?? g.d4);
     const year = g.y1 ?? g.y3 ?? g.y4;
@@ -144,20 +150,79 @@ export function findDates(text: string): { dates: FoundDate[]; rest: string } {
   return { dates, rest };
 }
 
+/** Finds weekdays as Sun to Sat. `rest` is the text without them. */
+export function findWeekdays(text: string): { days: string[]; rest: string } {
+  const days: string[] = [];
+  const rest = text.replace(WEEKDAY, (match: string, name?: string, han?: string) => {
+    if (name === 'sat' || name === 'sun') return match; // "guest sat down", not a day
+    days.push(name ? WEEKDAYS.get(name.toLowerCase())! : SHORT_DAYS['日一二三四五六'.indexOf(han!.replace('天', '日'))]!);
+    return ' ';
+  });
+  return { days, rest };
+}
+
+const NUMERIC_DATE = /(?<![\d/.])(?:(\d{1,2})\s*[-–]\s*)?(\d{1,2})(?:\/(\d{1,2})(?:\/(\d{4}|\d{2}))?|([.-])(\d{1,2})\5(\d{4}))(?![\d/])/g;
+const AROUND_DATE = /\([^)]*\)|\b(?:night|shift|morning|date|logs?|handover|of|the|to|malam)\b|[夜晚早]班|[^\p{L}\p{N}]/giu;
+/** True when only words such as "Mon" and "night shift" are left once the date is taken out. */
+const isBare = (rest: string): boolean => findWeekdays(rest).rest.replace(AROUND_DATE, '') === '';
+
+/**
+ * Finds the dates in a heading, including 9/3 and 09.03.2026. Those count only when little else is on the line,
+ * because "Rooms 5/6" is not a date.
+ */
+function headingDates(line: string, monthFirst: boolean): { dates: FoundDate[]; rest: string } {
+  const written = findDates(line);
+  if (written.dates.length > 0) return written;
+  const dates: FoundDate[] = [];
+  let fullYears = true;
+  const rest = line.replace(NUMERIC_DATE, (_, from?: string, a?: string, b1?: string, y1?: string, _dot?: string, b2?: string, y2?: string) => {
+    const year = y1 ?? y2;
+    fullYears &&= year?.length === 4;
+    for (const first of from ? [from, a] : [a]) {
+      const [day, month] = monthFirst ? [b1 ?? b2, first] : [first, b1 ?? b2];
+      dates.push({ year: year ? Number(year) + (year.length === 2 ? 2000 : 0) : null, month: Number(month), day: Number(day) });
+    }
+    return ' ';
+  });
+  return isBare(rest) || (fullYears && /^\s*#/.test(line)) ? { dates, rest } : written;
+}
+
+/** True when a text holds a number that is not part of a date. */
+export const holdsNumber = (text: string): boolean => /\p{N}/u.test(headingDates(text, false).rest);
+
+/** A missing year becomes the one closest to the requested morning. undefined means the date does not exist. */
+function closestDay({ year, month, day }: FoundDate, morningDate: string): number | undefined {
+  const target = Date.parse(morningDate);
+  const years = year ? [year] : [-1, 0, 1].map((step) => Number(morningDate.slice(0, 4)) + step);
+  return years
+    .map((y) => `${String(y).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`)
+    .filter(isRealDate)
+    .map((date) => Date.parse(date))
+    .sort((a, b) => Math.abs(a - target) - Math.abs(b - target))[0];
+}
+
+/** 9/3 can be March or September. A log is read one way throughout: the way that gives real dates close to the morning. */
+function dateOrder(lines: string[], morningDate: string): { monthFirst: boolean; warnings: string[] } {
+  const headings = lines.filter((line) => (/^\s*#/.test(line) || !MARKER.test(line)) && findDates(line).dates.length === 0);
+  const read = (monthFirst: boolean) =>
+    headings.flatMap((line) => headingDates(line, monthFirst).dates.map((date) => closestDay(date, morningDate)));
+  const distance = (days: (number | undefined)[]) =>
+    days.reduce<number>((sum, day) => sum + (day === undefined ? 1000 * DAY : Math.abs(day - Date.parse(morningDate))), 0);
+  const [dayFirst, other] = [read(false), read(true)];
+  const monthFirst = distance(other) < distance(dayFirst);
+  const unsure = ![...dayFirst, ...other].includes(undefined) && dayFirst.some((day, index) => day !== other[index]);
+  if (!unsure) return { monthFirst, warnings: [] };
+  const example = headings.find((line) => headingDates(line, false).dates.length > 0)!.match(NUMERIC_DATE)![0];
+  const [used, unused] = monthFirst ? ['month/day', 'day'] : ['day/month', 'month'];
+  return { monthFirst, warnings: [`Dates such as "${example}" in the log were read as ${used}. Check them if this hotel writes the ${unused} first.`] };
+}
+
 interface Night { start: string; morning: string; at: number }
 
-/** Reads the night a heading describes. A missing year becomes the one closest to the requested morning. */
-function nightOf(line: string, morningDate: string, timezone: string): Night | null {
-  const { dates, rest } = findDates(line);
-  const target = Date.parse(morningDate);
-  const days = dates.map(({ year, month, day }) => {
-    const years = year ? [year] : [-1, 0, 1].map((step) => Number(morningDate.slice(0, 4)) + step);
-    return years
-      .map((y) => `${String(y).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`)
-      .filter(isRealDate)
-      .map((date) => Date.parse(date))
-      .sort((a, b) => Math.abs(a - target) - Math.abs(b - target))[0];
-  });
+/** Reads the night a heading describes. */
+function nightOf(line: string, morningDate: string, timezone: string, monthFirst: boolean): Night | null {
+  const { dates, rest } = headingDates(line, monthFirst);
+  const days = dates.map((date) => closestDay(date, morningDate));
   const [first, second] = days;
   if (first === undefined || days.length > 2) return null;
   let morning: number;
@@ -176,9 +241,9 @@ function nightOf(line: string, morningDate: string, timezone: string): Night | n
 }
 
 const isDateLine = (line: string): boolean => {
-  const { dates, rest } = findDates(line);
+  const { dates, rest } = headingDates(line, false);
   const other = rest.replace(/[\s\p{P}\p{S}]/gu, '');
-  return dates.length > 0 && (/^\W*(?:night|shift|date|log|handover)\b/i.test(line) || (other.length <= 12 && !/\d/.test(other)));
+  return dates.length > 0 && (isBare(rest) || /^\W*(?:night|shift|date|log|handover)\b/i.test(line) || (other.length <= 12 && !/\d/.test(other)));
 };
 
 const MARKER = /^\s*(?:#{1,6}\s+|>\s?|[-*•–]\s+|\d{1,2}[.)]\s+)/;
@@ -188,14 +253,16 @@ const TIMED_LINE = /^\s*(?:\d{1,2}[:.]\d{2}(?!\d)|\d{4}\s?h(?:rs)?\b)/i;
  * Splits the log into headings, bullets, timed lines and paragraphs.
  * Every non-blank line ends up in an excerpt, headings included, so nothing is dropped unseen.
  */
-function splitProse(raw: string, morningDate: string, timezone: string): Source[] {
+function splitProse(raw: string, morningDate: string, timezone: string): { logs: Source[]; warnings: string[] } {
+  const lines = raw.split('\n');
+  const { monthFirst, warnings } = dateOrder(lines, morningDate);
   const blocks: { start: number; end: number; night: Night | null }[] = [];
   let night: Night | null = null;
   let nightLevel = 0;
   let current: (typeof blocks)[number] | null = null;
   let position = 0;
 
-  for (const line of raw.split('\n')) {
+  for (const line of lines) {
     const start = position;
     position += line.length + 1;
     const text = line.trim();
@@ -208,7 +275,7 @@ function splitProse(raw: string, morningDate: string, timezone: string): Source[
     const dateLine = (level > 0 || !marker) && isDateLine(text);
     const outer = level > 0 && level <= nightLevel;
     if (dateLine || outer || (level > 0 && night === null)) {
-      night = nightOf(text, morningDate, timezone);
+      night = nightOf(text, morningDate, timezone, monthFirst);
       nightLevel = night ? level : 0;
     }
     const end = start + line.trimEnd().length;
@@ -224,7 +291,7 @@ function splitProse(raw: string, morningDate: string, timezone: string): Source[
   }
 
   const counts = new Map<string, number>();
-  return blocks.map((block) => {
+  const logs = blocks.map((block): Source => {
     const key = block.night?.start ?? 'undated';
     const number = (counts.get(key) ?? 0) + 1;
     counts.set(key, number);
@@ -243,6 +310,7 @@ function splitProse(raw: string, morningDate: string, timezone: string): Source[
       status: null,
     };
   });
+  return { logs, warnings };
 }
 
 function parseEvent(value: unknown, index: number, offset: number): Source {
@@ -287,13 +355,13 @@ export function parseInput(raw: string): Input {
   if (typeof proseText !== 'string') return invalid('proseText must be a string.');
 
   const cutoff = Date.parse(`${morningDate}T07:00:00${hotel.timezone}`);
+  const { logs, warnings } = splitProse(proseText, morningDate, hotel.timezone);
   const all = [
     ...body.events.map((event, index) => parseEvent(event, index, offset)),
-    ...splitProse(proseText, morningDate, hotel.timezone),
+    ...logs,
   ].filter((source) => source.at === null || source.at <= cutoff);
 
   // Two entries under one ID would hide one of them. Keep both and say so.
-  const warnings: string[] = [];
   const sources = new Map<string, Source>();
   for (const source of all) {
     const id = source.id;

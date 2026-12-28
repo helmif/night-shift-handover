@@ -37,7 +37,7 @@ The model never sets `state` or `priority`.
 - Every ref exists in `sources` and falls before the cutoff.
 - Every item quotes each source it cites, and code checks the quote is an exact substring.
 - Every number, room, time and amount in the text appears in a cited source or is computed by code.
-- Every input entry is accounted for. Code adds any that the model left out.
+- Every input entry is accounted for. Code adds any that the model left out, and any log entry with a "Room N" that no item citing it mentions.
 - An assumed fix is not a fix. A later dispute reopens a settled issue.
 - Priority does not drop from one morning to the next without new evidence.
 
@@ -50,7 +50,7 @@ The model never sets `state` or `priority`.
 - If the whole model response is unusable (API error, refusal, cut-off output, schema failure, or a hijacked result), retry once, then return `502`.
 - A result counts as hijacked when it ignores more than half of the entries that need reporting: events not marked resolved, and log lines with a number in them.
 - If a single item fails its checks, retry once, then show its source text marked as not summarised.
-- A feed with nothing before the cutoff returns `200` with a warning, without calling the model. Any other feed never returns an empty `200`.
+- A feed with nothing before the cutoff returns `200` with a warning, without calling the model. Any other feed never returns an empty `200` without a warning.
 
 ## Model
 
@@ -68,7 +68,7 @@ The model never sets `state` or `priority`.
 - Keep `public/`. Without it, Vercel serves the whole repo as static files.
 - `public/index.html` is the browser view: one file, no build step. All content goes through its `el()` helper, which only creates text nodes.
 - `public/data/` is a copy of `data/` for the browser view. A test fails if they differ.
-- Logs are one JSON object per line with the hotel ID, morning, request ID and reason. Never log secrets, entry text or guest names; name entry IDs instead.
+- Logs are one JSON object per line with the hotel ID, morning, request ID and reason, plus the effects, category, state and priority of each item. Never log secrets, entry text or guest names; name entry IDs instead.
 
 ## Commands
 

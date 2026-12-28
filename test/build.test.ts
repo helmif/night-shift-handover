@@ -152,6 +152,48 @@ test('supported values pass in other notations', async () => {
   assert.deepEqual([...factsIn('Room 3 may be free').date], []);
 });
 
+test('values the entry gives in words or in another language are supported', async () => {
+  const cases: [source: string, text: string][] = [
+    ['Three passports could not be scanned.', '3 passports could not be scanned.'],
+    ['Report it within forty-eight hours.', 'Report it within 48 hours.'],
+    ['Vendor is coming on saturday.', 'The vendor is coming on Saturday.'],
+    ['Teknisi datang hari Sabtu jam tiga pagi.', 'The technician comes on Saturday at 3am.'],
+    ['Tamu di dua belas kamar komplain.', 'Guests in 12 rooms complained.'],
+    ['三本护照没有扫描。', '3 passports were not scanned.'],
+    ['客人凌晨三点投诉空调。', 'A guest complained about the aircon at 3am.'],
+    ['客人凌晨三点半投诉空调。', 'A guest complained about the aircon at 3:30am.'],
+    ['客人3点15分投诉空调。', 'A guest complained about the aircon at 03:15.'],
+    ['师傅星期六早上来，要二十四小时。', 'The technician comes on Saturday morning and needs 24 hours.'],
+    ['师傅周日来。', 'The technician comes on Sunday.'],
+  ];
+  const problemsFor = async (source: string, text: string) =>
+    (await run(inputOf({ events: [event('e1', T, source)] }), draft([issue(text, 'complaint', [['e1', 'opens', source]])]))).problems.join();
+  for (const [source, text] of cases) assert.equal(await problemsFor(source, text), '', text);
+  // The wrong value is still caught.
+  assert.match(await problemsFor('三本护照没有扫描。', '4 passports were not scanned.'), /number 4/);
+  assert.match(await problemsFor('客人凌晨三点半投诉空调。', 'A guest complained at 4:30am.'), /time 04:30/);
+  assert.match(await problemsFor('师傅星期六早上来。', 'The technician comes on Friday.'), /weekday Fri/);
+  assert.match(await problemsFor('师傅星期三早上来。', '3 technicians come.'), /number 3/);
+});
+
+test('room numbers with a letter are supported', async () => {
+  const check = async (room: string, text: string) =>
+    (await run(inputOf({ events: [event('e1', T, 'Aircon broken.', { room })] }), draft([issue(text, 'complaint', [['e1', 'opens', 'Aircon broken']])]))).problems.join();
+  assert.equal(await check('12A', 'Room 12A: aircon broken.'), '');
+  assert.equal(await check('B12', 'Room B12: aircon broken.'), '');
+  assert.match(await check('12A', 'Room 12B: aircon broken.'), /room 12b/);
+  assert.match(await check('12A', 'Room 12: aircon broken.'), /room 12\b/);
+  assert.deepEqual([...factsIn('Rooms 12A, 14b and 15').room], ['12a', '14b', '15']);
+
+  const events = [event('in', '2026-03-07T01:00:00+08:00', 'Rooms 12A, 14 not sent.'), event('rule', T, 'Forms are due 48 hours after check-in.')];
+  const { handover, problems } = await run(inputOf({ events }), draft([issue('Rooms 12A, 14: send the forms.', 'legal_deadline', [['in', 'opens', 'not sent'], ['rule', 'updates', 'due 48 hours']], {
+    deadline: { count: 48, unit: 'hours', ruleRef: 'rule', starts: [{ ref: 'in', rooms: ['12A'] }] },
+  })]));
+  assert.deepEqual(problems, []);
+  assert.match(handover.items[0]!.flags[0]!, /^Overdue: room 12A is past/);
+  assert.match(handover.items[0]!.flags.join(), /No deadline was worked out for room 14\./);
+});
+
 test('an unknown or post-cutoff ref is rejected', async () => {
   const reply = may29();
   reply.issues.push(issue('Deposit never collected.', 'money_unsettled', [['evt_0014', 'opens', 'never collected']]));
@@ -181,6 +223,32 @@ test('one omitted open entry is added back word for word', async () => {
   assert.match(item.text, /Room 226: "Housekeeping found a cracked basin/);
   assert.deepEqual([item.priority, item.state], ['pending', 'new_tonight']);
   assert.match(handover.warnings.join('\n'), /evt_0023 was missing from the summary/);
+});
+
+test('a problem left out of a paragraph with several is added back', async () => {
+  const text = 'Room 5 leak near the lift. Room 6 guest locked out, passport inside. 7号房 no-show.';
+  const input = inputOf({ proseText: `## Night of 9 March\n\n${text}` });
+  const [title, log] = input.sources.map(({ id }) => id) as [string, string];
+  const about = (summary: string) => issue(summary, 'safety_hazard', [[log, 'opens', 'Room 5 leak']]);
+  const { handover, problems, feedback } = await run(input, draft([about('Room 5: leak near the lift.')], [title]));
+  assert.equal(feedback.length, 2);
+  assert.deepEqual(problems, [`${log} mentions rooms 6, 7, but no issue citing it does.`]);
+  assert.match(handover.warnings.join(), new RegExp(`summary of ${log} leaves out rooms 6, 7`));
+  const added = itemFor(handover, log, false);
+  assert.deepEqual([added.priority, added.state], ['pending', 'new_tonight']);
+  assert.ok(added.text.includes(text));
+
+  const complete = await run(input, draft([about('Room 5: leak near the lift.'), about('Rooms 6 and 7: guests to follow up.')], [title]));
+  assert.deepEqual([complete.problems, complete.handover.items.length], [[], 2]);
+});
+
+test('a feed with entries but no items always warns', async () => {
+  for (const line of ['Strong gas smell in the kitchen, nobody came.', '']) {
+    const input = inputOf({ proseText: `## Night of 9 March\n\n${line}` });
+    const { handover } = await run(input, draft([], input.sources.map(({ id }) => id)));
+    assert.deepEqual(handover.items, []);
+    assert.match(handover.warnings.join(), /No items were found.*not mean the night was clear/);
+  }
 });
 
 test('a hijacked "all clear" fails twice and ends in 502', async () => {

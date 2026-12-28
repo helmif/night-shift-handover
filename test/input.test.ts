@@ -101,6 +101,39 @@ test('unseen log layouts are dated by their headings', () => {
   assert.deepEqual(nights('## Night of 8 March\n- Guest in 204 leaves on 12 March\n- Lift broken').map(([, date]) => date), Array(3).fill('2026-03-08'));
 });
 
+test('numeric and lowercase date headings are read', () => {
+  const dates = (heading: string, morningDate = '2026-03-10') => inputOf({ proseText: `${heading}\n\n- Lift broken`, morningDate }).sources.map(({ date }) => date);
+  const headings = [
+    '## Night of 9/3', '## 09/03/2026 night shift', '## 09.03.2026', '## 09/03/26', '## 2026/3/9', '## 09/03/2026 relief log by Siti', '## Mon 9/3 (relief cover, system was down)', '9/3',
+    '## Night of Mon 9/3 → morning Tue 10/3', '## 9-10/3', 'Date: 09/03/2026', '## 9/3 夜班', '## night of 9 march',
+  ];
+  for (const heading of headings) assert.deepEqual(dates(heading), ['2026-03-09', '2026-03-09'], heading);
+  // Without a # the line still starts a new night.
+  for (const heading of ['Mon 9/3 night shift', 'Mon 9 March night shift']) {
+    assert.deepEqual(dates(`Sun 8 March\n- Boiler noise\n\n${heading}`).slice(2), ['2026-03-09', '2026-03-09'], heading);
+  }
+  // Month first, because there is no month 13.
+  assert.deepEqual(dates('## 3/13/2026', '2026-03-14'), ['2026-03-13', '2026-03-13']);
+  // Not dates: rooms, a fraction, and years far from the requested morning.
+  for (const heading of ['## Rooms 5/6', '## Floors 2/3 patrol', '## 26-03-09']) assert.deepEqual(dates(heading), [null, null], heading);
+});
+
+test('an entry under a later numeric heading is excluded', () => {
+  const input = inputOf({ proseText: '## 09/03/2026 night shift\n- Lift broken\n\n## 12/03/2026 night shift\n- Room 9 locked out' });
+  assert.deepEqual(input.sources.map(({ text }) => text), ['09/03/2026 night shift', 'Lift broken']);
+});
+
+test('one log uses one day and month order, and an order that could be either is flagged', () => {
+  const read = (proseText: string) => {
+    const { sources, warnings } = inputOf({ proseText });
+    return [sources.map(({ date }) => date), warnings];
+  };
+  assert.deepEqual(read('## 7/3\n\n## 9/3'), [['2026-03-07', '2026-03-09'], ['Dates such as "7/3" in the log were read as day/month. Check them if this hotel writes the month first.']]);
+  assert.deepEqual(read('## 3/7\n\n## 3/9'), [['2026-03-07', '2026-03-09'], ['Dates such as "3/7" in the log were read as month/day. Check them if this hotel writes the day first.']]);
+  // 28 cannot be a month, so nothing is left to check.
+  assert.deepEqual(read('## 28/2\n\n## 9/3'), [['2026-02-28', '2026-03-09'], []]);
+});
+
 test('later nights in the log are excluded and undated text is kept as undated', () => {
   const input = inputOf({ proseText: 'Boiler noise\n\n## Night of 9 March\nA\n\n## Night of 10 March\nB\n\n## Next shift\nC' });
   assert.deepEqual(input.sources.map(({ text, date }) => [text, date]), [

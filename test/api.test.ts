@@ -51,6 +51,16 @@ test('a real feed returns the handover and an info log line', async () => {
   assert.deepEqual([log.level, log.hotelId, log.attempts, log.items, log.reasons], ['info', 'lumen-sg', 1, { act: 6, pending: 6, fyi: 7 }, []]);
 });
 
+test('the log says how every item got its state and priority, without entry text', async () => {
+  const good = draft([issue('Lift stuck.', 'needs_approval', [['e1', 'opens', 'Lift stuck']])]);
+  const { log, line } = await post(feed, async () => good);
+  assert.deepEqual(log.decisions, [
+    { entries: { e1: 'opens' }, category: 'needs_approval', overdue: false, state: 'new_tonight', priority: 'pending', summarised: true },
+    { entries: { e2: null }, category: null, overdue: false, state: 'new_tonight', priority: 'pending', summarised: false },
+  ]);
+  assert.doesNotMatch(line, /Ann Lee|Bo Tan|Lift stuck|Fire door/);
+});
+
 test('a generation failure returns 502 with no items, and logs both reasons', async () => {
   const { res, body, log } = await post(feed, async () => { throw new Error('The model stopped with refusal.'); });
   assert.equal(res.status, 502);
